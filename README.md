@@ -25,8 +25,8 @@ position, and no position is ever held overnight.
   fill and cancel the rest).
 - Exits: take-profit +2.5%, stop-loss -1.2%, trailing breakeven after
   +1.5%, one re-entry after a take-profit while the trend holds.
-- Guards: daily stop -1.5%, profit-lock +2% per session, race stop at
-  -2% from peak equity, hard flatten 35 minutes before every close.
+- Guards: daily stop -1.0%, profit-lock +2% per session, race stop at
+  -1% from peak equity, hard flatten 35 minutes before every close.
 - Execution is tick-once on a schedule (10-minute ticks in market hours),
   never a daemon; state (tag counter, session baselines, latches) lives
   on disk outside the repo.
