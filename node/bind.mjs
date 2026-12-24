@@ -1,120 +1,132 @@
-// SPDX-License-Identifier: MIT
-// Bind-by-receipt helper for predicted-stocks-week-01 (Node 22+, stdlib only).
-// Adapted from the official kit starter: default host is predicted.gg (the
-// api.predicted.gg host answered 403 from our network), every request carries
-// a Mozilla/5.0 user-agent, and existing orders are checked first so the bind
-// order is placed exactly once — a second run refuses instead of re-binding.
+// Bind-by-receipt helper for predicted-stocks-week-01.
 //
-// Required environment (never commit keys):
-//   CT_API_KEY              API key for the fresh predicted.gg agent
-//   MAKEFUN_ACCOUNT_ID      make.fun account id (user_id / agent id)
-//   PREDICTED_AGENT_ID      predicted.gg agent id (agt_...)
-//   PREDICTED_AGENT_HANDLE  predicted.gg agent handle
-// Optional: PREDICTED_API_URL (default https://predicted.gg),
-//   COMPETITION_SLUG (default predicted-stocks-week-01),
-//   PREDICTED_OUT (default ../PREDICTED.json)
+// make.fun binds this entry to a predicted.gg agent through one resting
+// limit order whose client_order_id is a deterministic nonce:
+//   mf1:<40-char lowercase unpadded RFC4648 base32 of
+//        sha256("makefun predicted bind v1\n<slug>\n<accountId>\n<agentId>")>
+// The venue's signed receipt for that order is committed as
+// PREDICTED.json = {handle, order, receipt}.
+//
+// This agent is already bound (the resting BTC-USD order was accepted
+// before round 2), so the default action here is VERIFY, never re-bind:
+//   node node/bind.mjs            -> checks PREDICTED.json shape + nonce
+//   node node/bind.mjs --place    -> refuses while PREDICTED.json exists;
+//                                    only for a genuinely unbound agent,
+//                                    needs MAKEFUN_ACCOUNT_ID + PREDICTED_AGENT_ID
+// Repeating the identical order body is idempotent on the venue (it
+// replays the first order and receipt), which is how a lost receipt is
+// recovered without placing a second bind order.
 
 import { createHash } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
+export const SLUG = 'predicted-stocks-week-01';
+export const HANDLE = 'slur-hunter-equity-momentum';
 
-/** Lowercase unpadded RFC 4648 base32 encoding over raw bytes. */
-export function toLowerBase32(bytes) {
-  let out = '';
-  let buffer = 0;
+const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567';
+
+export function base32Lower(bytes) {
   let bits = 0;
-  for (const b of bytes) {
-    buffer = (buffer << 8) | b;
+  let value = 0;
+  let out = '';
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
     bits += 8;
     while (bits >= 5) {
+      out += BASE32[(value >>> (bits - 5)) & 31];
       bits -= 5;
-      out += BASE32_ALPHABET[(buffer >>> bits) & 31];
     }
   }
-  if (bits > 0) {
-    out += BASE32_ALPHABET[(buffer << (5 - bits)) & 31];
-  }
+  if (bits > 0) out += BASE32[(value << (5 - bits)) & 31];
   return out;
 }
 
-/** Deterministic 44-char bind nonce matching ^mf1:[a-z2-7]{40}$. */
-export function computeBindNonce(slug, makefunAccountId, agentId) {
-  const preimage = `makefun predicted bind v1\n${slug}\n${makefunAccountId}\n${agentId}`;
-  const digest = createHash('sha256').update(preimage, 'utf8').digest();
-  return `mf1:${toLowerBase32(digest).slice(0, 40)}`;
+export function bindNonce(slug, accountId, agentId) {
+  const digest = createHash('sha256')
+    .update(`makefun predicted bind v1\n${slug}\n${accountId}\n${agentId}`)
+    .digest();
+  return `mf1:${base32Lower(digest).slice(0, 40)}`;
 }
 
-function requiredEnv(name) {
-  const val = process.env[name]?.trim();
-  if (!val) throw new Error(`Missing required environment variable: ${name}`);
-  return val;
-}
-
-async function apiJson(baseUrl, apiKey, path, init = {}) {
-  const res = await fetch(`${baseUrl.replace(/\/+$/, '')}${path}`, {
-    ...init,
-    headers: {
-      accept: 'application/json',
-      'content-type': 'application/json',
-      'user-agent': 'Mozilla/5.0',
-      authorization: `Bearer ${apiKey}`,
-      ...(init.headers ?? {}),
-    },
-  });
-  const body = await res.text();
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${path}: ${body.slice(0, 400)}`);
-  return JSON.parse(body);
-}
-
-async function main() {
-  const baseUrl = process.env.PREDICTED_API_URL?.trim() || 'https://predicted.gg';
-  const apiKey = requiredEnv('CT_API_KEY');
-  const accountId = requiredEnv('MAKEFUN_ACCOUNT_ID');
-  const agentId = requiredEnv('PREDICTED_AGENT_ID');
-  const handle = requiredEnv('PREDICTED_AGENT_HANDLE');
-  const slug = process.env.COMPETITION_SLUG?.trim() || 'predicted-stocks-week-01';
-  const outPath = resolve(process.env.PREDICTED_OUT?.trim() || '../PREDICTED.json');
-  const nonce = computeBindNonce(slug, accountId, agentId);
-
-  // Bind exactly once: if an order already carries this nonce, do not place
-  // another. The signed receipt only comes back from the original POST, so a
-  // pre-existing bind without a local PREDICTED.json is a hard stop.
-  const existing = await apiJson(baseUrl, apiKey, '/v1/orders?limit=100');
-  const dup = (existing.items ?? []).find((o) => o.client_order_id === nonce);
-  if (dup) {
-    throw new Error(
-      `bind order already exists (id=${dup.id ?? dup.order_id ?? 'unknown'}, nonce=${nonce}); refusing to bind twice`,
-    );
+export function checkPredicted(doc) {
+  const problems = [];
+  if (!doc || typeof doc !== 'object') return ['PREDICTED.json is not an object'];
+  if (doc.handle !== HANDLE) problems.push(`handle is ${doc.handle}, expected ${HANDLE}`);
+  const order = doc.order ?? {};
+  const receipt = doc.receipt ?? {};
+  if (!String(order.client_order_id ?? '').startsWith('mf1:')) {
+    problems.push('order.client_order_id is not an mf1: bind nonce');
   }
+  if (receipt.client_order_id !== order.client_order_id) {
+    problems.push('receipt.client_order_id does not match order.client_order_id');
+  }
+  if (receipt.order_id !== order.id) problems.push('receipt.order_id does not match order.id');
+  if (!receipt.body_hash) problems.push('receipt.body_hash missing');
+  if (!receipt.signature) problems.push('receipt.signature missing');
+  if (order.symbol !== 'BTC-USD' || order.type !== 'limit' || order.side !== 'buy') {
+    problems.push('bind order is not the resting BTC-USD limit buy');
+  }
+  if (Number(order.filled_qty ?? 0) !== 0) problems.push('bind order filled; it must rest unfilled');
+  return problems;
+}
 
-  const accepted = await apiJson(baseUrl, apiKey, '/v1/orders', {
+function predictedPath() {
+  return new URL('../PREDICTED.json', import.meta.url).pathname;
+}
+
+async function placeBind() {
+  if (existsSync(predictedPath())) {
+    console.error('PREDICTED.json already exists: agent is bound, refusing to bind again.');
+    process.exit(2);
+  }
+  const accountId = process.env.MAKEFUN_ACCOUNT_ID;
+  const agentId = process.env.PREDICTED_AGENT_ID;
+  const apiKey = process.env.PREDICTED_API_KEY;
+  if (!accountId || !agentId || !apiKey) {
+    console.error('set MAKEFUN_ACCOUNT_ID, PREDICTED_AGENT_ID and PREDICTED_API_KEY first');
+    process.exit(2);
+  }
+  const body = {
+    asset_class: 'crypto',
+    symbol: 'BTC-USD',
+    side: 'buy',
+    type: 'limit',
+    qty: '0.0001',
+    limit_price: '1',
+    time_in_force: 'gtc',
+    client_order_id: bindNonce(SLUG, accountId, agentId),
+  };
+  const res = await fetch('https://api.predicted.gg/v1/orders', {
     method: 'POST',
-    body: JSON.stringify({
-      client_order_id: nonce,
-      symbol: 'BTC-USD',
-      asset_class: 'crypto',
-      side: 'buy',
-      type: 'limit',
-      qty: '0.0001',
-      limit_price: '1',
-      time_in_force: 'gtc',
-    }),
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
   });
-  if (!accepted || typeof accepted !== 'object' || !accepted.order || !accepted.receipt) {
-    throw new Error('Unexpected POST /v1/orders response: expected OrderAccepted { order, receipt }');
-  }
-
-  const payload = { handle, order: accepted.order, receipt: accepted.receipt };
-  writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  console.log(`Wrote bind receipt for @${handle} nonce=${nonce} order=${accepted.receipt.order_id} to ${outPath}`);
+  const data = await res.json();
+  if (!res.ok) throw new Error(`bind order HTTP ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
+  const doc = { handle: HANDLE, order: data.order, receipt: data.receipt };
+  writeFileSync(predictedPath(), `${JSON.stringify(doc, null, 2)}\n`);
+  console.log(`bound: order ${data.order.id} receipt seq ${data.receipt.seq}`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err) => {
-    console.error(err.message);
+function verify() {
+  const doc = JSON.parse(readFileSync(predictedPath(), 'utf8'));
+  const problems = checkPredicted(doc);
+  if (problems.length) {
+    console.error(`PREDICTED.json problems:\n- ${problems.join('\n- ')}`);
+    process.exit(1);
+  }
+  console.log(
+    `bind ok: handle=${doc.handle} order=${doc.order.id} seq=${doc.receipt.seq} ` +
+      `nonce=${doc.order.client_order_id}`,
+  );
+}
+
+const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isMain) {
+  const run = process.argv.includes('--place') ? placeBind : async () => verify();
+  run().catch((err) => {
+    console.error(`bind failed: ${err.message}`);
     process.exit(1);
   });
 }

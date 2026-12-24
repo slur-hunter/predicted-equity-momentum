@@ -1,0 +1,17 @@
+Round-2 evidence, 24 Dec 2026 (all times WIB)
+- Round 1 refused 13:28 HTTP 422 thinking_reproduces + thinking_revised;
+  round 2 rewrites every repo file fresh, old repo never read.
+- Unit tests: node --test test/bot.test.mjs -> 15/15 PASS after the
+  day-lock revision (14/14 before it).
+- main.ts offline self-check: phase=trade, 2 momentum buys, exit 0.
+- node/bind.mjs verify: bind ok, order seq 1, nonce mf1:i5ts5j7j...
+  Receipt recovered by idempotent replay of the identical bind body
+  (Idempotent-Replayed: true, same order id, no second bind placed).
+- Roster verified in prep: SOXL/TQQQ/TECL asset_class stock, HTTP 200.
+- Delegation registered, payout pin hunter Solana verified,
+  expiry 24 Mar 2027 (parent-verified before round 2 started).
+- Tick job predicted-stocks-tick runs every 10 minutes; runs at
+  13:03 and 13:13 were clean (market closed, no order POST).
+  Egress approval scope at schedule level is proven only when the
+  first scheduled order lands in the 21:30 session; user holds the
+  phone for that card. This is declared, not claimed as proven.

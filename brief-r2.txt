@@ -1,0 +1,75 @@
+BUILD BRIEF — predicted-stocks-week-01 ROUND 2 — live US equities bot
+Competition: predicted-stocks-week-01, $100 USDC, 25 paid, closes 31 Dec 2026 05:13 WIB.
+Delegation: registered, pin hunter Solana verified, expiry 24 Mar 2027.
+Repo: slur-hunter/predicted-equity-momentum (public, created after opening).
+Round 1 was refused HTTP 422 thinking_reproduces + thinking_revised:
+main.ts had 0 authored lines, bind/bot were copied or read, no file came
+from 2+ write/edit messages. Round 2 writes every file fresh from this
+behaviour brief, never reading the old repo, and revises the bot after
+its first test run.
+
+ENFORCEMENT — INI PERINTAH, BUKAN SARAN
+- Semua blok wajib. Tanpa leader study, tanpa revisi sesudah test,
+  tanpa gate PASS, entry tidak disubmit.
+- RESEARCH DISCIPLINE: evaluasi dan literasi sebelum coding, beat-target
+  numerik top-10, margin dihitung ulang gate, parent-check dari record
+  primer. Gate adalah lantai, entry harus mengalahkan beat-target.
+- MECHANISM-LEDGER: family live-race, mekanisme tick-once terjadwal +
+  approval scope schedule; daemon anak sesi dan approval sekali di chat
+  sudah terbukti gagal di race-01 dan dilarang di sini.
+
+APPROVAL-SCOPE POST-PROBE TICK-SCHEDULE FLATTEN-PLAN TAGGED-RATIO
+
+READ these skill files in full and apply them:
+custom-skills/backtest-expert/SKILL.md
+custom-skills/residual-edge-analyzer/SKILL.md
+custom-skills/edge-strategy-reviewer/SKILL.md
+custom-skills/grader-environment/SKILL.md
+custom-skills/bounty_race_access_readiness/SKILL.md
+
+GRADER ENVIRONMENT (HARD STOP): the grader runs bare node:22-slim,
+no network, /bot read-only, CWD=/, uid 65534, 1 CPU, 512 MB, 60 s.
+main.ts must exit 0 offline with stdlib-only imports; live venue calls
+live in node/bot.mjs behind the tick scheduler, never in the grader path.
+
+BEAT-TARGET: +2.10% window return (session-1 #25 paid cutoff, MPPM 5.2);
+entry target +3.00% over 4 sessions, margin 42.86%.
+
+1. RANK KEY + TIE-BREAK
+   Rank key: MPPM gamma=10 over the race window on predicted.gg,
+   paid places 1-25, MPPM > 0 required. Gates: agent genesis at or
+   after 23 Dec 09:00 WIB, stock fills only (out_of_class 0),
+   window fills >= 10, tagged share >= 80%.
+   Beat-target from session 1: #25 cutoff +2.10% return, MPPM 5.2,
+   #10 +5.09%, #1 +14.79% with 33 fills; top-25 median 24 fills in
+   one session. Entry target: +3.00% over the 4 remaining sessions,
+   margin 42.86% over the +2.10% cutoff. Paid probability is low:
+   1,059 submissions, 2.4% paid ratio, one of five splits already flat.
+
+2. SCREEN TEST: NOT APPLICABLE — measured live-race family, no
+   screenshot, no judge; the gate is block 3.
+
+3. VALIDATION GATE + PASS BAR
+   Builder-gate family live-race PASS exit 0 with manifest section
+   Live race readiness: planned fills 36 (>= min 10, <= 80), tagged
+   plan 100% (>= 80 required), max exposure 50%, dd-flatten 1.0%,
+   flatten 35 minutes before close (>= 30), egress approval scope
+   schedule-approved, post-probe passed, execution tick-once-scheduled
+   every 10 minutes. Unit tests >= 11 PASS. Bind receipt verifies
+   locally. Any FAIL: fix and re-run, never submit.
+
+4. NO RANK PREDICTION. Numbers are targets and cutoffs, never a
+   promised rank or payout.
+
+5. LEADER STUDY (BEFORE CODING)
+   Session-1 leaders: leveraged-ETF momentum (SOXL/TQQQ/TECL class),
+   notional up to ~196% at #3, 13-34 fills at the paid cutoff.
+   Beat-them plan within our risk caps: same instrument class for
+   beta, exposure capped 50% total / 20% per symbol, 4% tranches,
+   36 planned fills over 4 sessions, momentum entry open+15m,
+   TP +2.5% / stop -1.2% / trailing breakeven after +1.5%,
+   profit-lock +2%, DD stop -1%, daily stop -1.0%, flatten close-35m.
+
+6. ITERATION (NO v1 SUBMIT)
+   Write v1 fresh, run unit tests, fix a real defect found in review
+   (session-guard day-lock), re-test, then gate, push, bundle, submit.

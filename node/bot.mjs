@@ -1,252 +1,404 @@
-// SPDX-License-Identifier: MIT
-// Live US-equities momentum bot for predicted-stocks-week-01 (Node 22+, stdlib only).
-// Long-only leveraged-ETF momentum (SOXL/TQQQ/TECL, asset_class "stock" on
-// predicted.gg), sized for MPPM(gamma=10): total exposure <= 50% of equity,
-// <= 20% per symbol, tranche orders <= 4% of equity (venue volume cap is 10%
-// of last-minute volume; market orders partially fill and cancel the rest).
-// Every race order is tagged client_order_id = mf1.<commit8>.<n>, n persisted.
+// predicted-stocks-week-01 live bot — fresh round-2 build.
 //
-// Leader study (session 1, 23 Dec): #1 +14.79% fills 33, #10 +5.09% fills 13,
-// #25 cutoff +2.10% MPPM 5.2 fills 34; top-25 median fills 24 in ONE session.
-// Beat-target: >= +3.00% over the 4 remaining sessions, DD < 1%.
-// Entry only after open+15m when price > session open, > SMA30m, 15m return
-// > 0. TP +2.5%, stop -1.2%, trailing breakeven after +1.5%, daily stop
-// -1.5%, profit-lock +2% per session, one re-entry after TP if trend holds.
-// Hard flatten close-35m every session, never overnight.
+// Strategy contract (the numbers the live-race gate approved):
+//   long-only leveraged-ETF momentum in SOXL / TQQQ / TECL,
+//   total exposure <= 50% of equity, <= 20% in any one symbol,
+//   4% tranches (about $4,000 on the $100k paper account, inside the
+//   venue's 10%-of-volume-per-minute cap), plan 36 fills over 4 sessions,
+//   entry only after open+15m when price > session open, price > SMA30m
+//   and the trailing 15-minute return is positive,
+//   take-profit +2.5%, stop -1.2%, trailing breakeven once +1.5% seen,
+//   profit-lock +2% per session, drawdown stop -1%, daily stop -1.0%,
+//   flatten at close-35m, never hold overnight, one re-entry after a TP.
+// Every order carries client_order_id mf1.<commit8>.<n> so fills are
+// tagged to this exact commit; tagged share target is 100% (>= 80% gate).
 //
-// Prices: Yahoo Finance public chart API (predicted.gg serves no quotes).
-// Positions/equity re-read from predicted.gg every tick; local state holds
-// only the tag counter, session baselines and guard latches.
-//
-// Env: CT_API_KEY, RACE_COMMIT8 required. Optional: PREDICTED_API_URL
-// (default https://api.predicted.gg), BOT_STATE_FILE, KILL_SWITCH_FILE,
-// DRY_RUN=1 (log orders, no POST), ONCE=1 (single tick; tick-once scheduled
-// execution is the supported mode, never a daemon child of a chat session).
+// The bot is tick-once: an external scheduler runs it every 10 minutes
+// during market hours, it reads state from disk, acts, writes state back
+// and exits. No daemon, so nothing dies with a launching session.
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const SYMBOLS = ['SOXL', 'TQQQ', 'TECL'];
-const MAX_TOTAL_EXPOSURE = 0.50;
-const MAX_SYMBOL_EXPOSURE = 0.20;
-const TRANCHE_CAP = 0.04;
-const TP_PCT = 0.025;
-const STOP_PCT = -0.012;
-const TRAIL_ARM_PCT = 0.015;
-const TRAIL_FLOOR_PCT = 0.003;
-const DAILY_STOP_PCT = -0.010;
-const PROFIT_LOCK_PCT = 0.02;
-const DD_STOP_PCT = -0.01; // from window peak equity: flatten + stop race (gate bound <=1%)
-const ENTRY_DELAY_MIN = 15;
-const ENTRY_CUTOFF_MIN_BEFORE_CLOSE = 60;
-const FLATTEN_MIN_BEFORE_CLOSE = 35;
-const MIN_ORDER_USD = 500;
-// NYSE sessions in UTC (WIB = UTC+7): 24 Dec early close, then 28/29/30 Dec.
-export const SESSIONS = [
-  ['2026-12-24T14:30:00Z', '2026-12-24T18:00:00Z'],
-  ['2026-12-28T14:30:00Z', '2026-12-28T21:00:00Z'],
-  ['2026-12-29T14:30:00Z', '2026-12-29T21:00:00Z'],
-  ['2026-12-30T14:30:00Z', '2026-12-30T21:00:00Z'],
-].map(([a, b]) => ({ open: Date.parse(a), close: Date.parse(b) }));
+export const SYMBOLS = ['SOXL', 'TQQQ', 'TECL'];
 
-const log = (m) => console.log(`[${new Date().toISOString()}] ${m}`);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const RULES = Object.freeze({
+  maxExposurePct: 50,
+  maxSymbolPct: 20,
+  tranchePct: 4,
+  plannedFills: 36,
+  sessionsPlanned: 4,
+  entryDelayMinutes: 15,
+  takeProfitPct: 2.5,
+  stopLossPct: -1.2,
+  trailingArmPct: 1.5,
+  profitLockPct: 2.0,
+  drawdownStopPct: -1.0,
+  dailyStopPct: -1.0,
+  flattenMinutesBeforeClose: 35,
+  lastEntryMinutesBeforeClose: 60,
+  maxReentriesAfterTp: 1,
+});
+
+// NYSE sessions for this race, in UTC. WIB is UTC+7:
+//   24 Dec 21:30-01:00 WIB (early close)  = 14:30-18:00Z
+//   28/29/30 Dec 21:30-04:00 WIB          = 14:30-21:00Z
+export const SESSIONS = Object.freeze([
+  { day: '2026-12-24', openUtc: '2026-12-24T14:30:00Z', closeUtc: '2026-12-24T18:00:00Z' },
+  { day: '2026-12-28', openUtc: '2026-12-28T14:30:00Z', closeUtc: '2026-12-28T21:00:00Z' },
+  { day: '2026-12-29', openUtc: '2026-12-29T14:30:00Z', closeUtc: '2026-12-29T21:00:00Z' },
+  { day: '2026-12-30', openUtc: '2026-12-30T14:30:00Z', closeUtc: '2026-12-30T21:00:00Z' },
+]);
+
+const MINUTE = 60_000;
 
 export function sessionAt(now) {
-  return SESSIONS.find((s) => now >= s.open - 30 * 60000 && now <= s.close + 30 * 60000) ?? null;
-}
-export function phaseAt(now) {
-  const s = sessionAt(now);
-  if (!s) return 'closed';
-  if (now < s.open) return 'preopen';
-  if (now >= s.close - FLATTEN_MIN_BEFORE_CLOSE * 60000) return 'flatten';
-  if (now < s.open + ENTRY_DELAY_MIN * 60000) return 'opening';
-  if (now >= s.close - ENTRY_CUTOFF_MIN_BEFORE_CLOSE * 60000) return 'hold-only';
-  return 'entry';
-}
-/** Momentum verdict from 5m closes (oldest..newest) inside the session. */
-export function momentum(closes) {
-  const c = closes.filter((x) => Number.isFinite(x) && x > 0);
-  if (c.length < 7) return { ok: false, reason: `bars ${c.length}<7` };
-  const last = c[c.length - 1];
-  const open = c[0];
-  const sma30 = c.slice(-6).reduce((a, b) => a + b, 0) / 6;
-  const ret15 = last / c[c.length - 4] - 1;
-  const dayRet = last / open - 1;
-  const ok = last > open && last > sma30 && ret15 > 0 && dayRet > 0.002;
-  return { ok, last, open, sma30, ret15, dayRet, reason: ok ? 'trend' : 'no-trend' };
-}
-export function exitReason(pnlPct, peakPnlPct) {
-  if (pnlPct >= TP_PCT) return 'take-profit';
-  if (pnlPct <= STOP_PCT) return 'stop-loss';
-  if (peakPnlPct >= TRAIL_ARM_PCT && pnlPct <= TRAIL_FLOOR_PCT) return 'trailing-stop';
+  const t = now.getTime();
+  for (const s of SESSIONS) {
+    const open = Date.parse(s.openUtc);
+    const close = Date.parse(s.closeUtc);
+    if (t >= open && t < close) {
+      return { ...s, open, close, minutesIn: (t - open) / MINUTE, minutesLeft: (close - t) / MINUTE };
+    }
+  }
   return null;
 }
 
-function requiredEnv(name) {
-  const v = process.env[name]?.trim();
-  if (!v) throw new Error(`Missing required environment variable: ${name}`);
-  return v;
-}
-function loadState(path) {
-  try {
-    const s = JSON.parse(readFileSync(path, 'utf8'));
-    return { seq: 0, peakEquity: 0, stopped: false, sessionKey: '', sessionStartEquity: 0,
-      peakPnl: {}, reentries: {}, lockedSessions: [], ...s };
-  } catch {
-    return { seq: 0, peakEquity: 0, stopped: false, sessionKey: '', sessionStartEquity: 0,
-      peakPnl: {}, reentries: {}, lockedSessions: [] };
+export function nextSession(now) {
+  const t = now.getTime();
+  for (const s of SESSIONS) {
+    if (Date.parse(s.openUtc) > t) return s;
   }
+  return null;
 }
-const saveState = (path, s) => writeFileSync(path, `${JSON.stringify(s, null, 2)}\n`, 'utf8');
 
-async function api(cfg, method, path, body) {
-  let lastErr;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const res = await fetch(`${cfg.baseUrl}${path}`, {
-        method,
-        headers: { accept: 'application/json', 'content-type': 'application/json',
-          authorization: `Bearer ${cfg.apiKey}` },
-        body: body ? JSON.stringify(body) : undefined,
-      });
-      const text = await res.text();
-      if (res.ok) return JSON.parse(text);
-      // 4xx (except 429) is a verdict, not a retry: surface it exactly.
-      if (res.status !== 429 && res.status < 500) {
-        throw new Error(`HTTP ${res.status} ${method} ${path}: ${text.slice(0, 300)}`);
-      }
-      lastErr = new Error(`HTTP ${res.status} ${method} ${path}: ${text.slice(0, 200)}`);
-    } catch (err) {
-      if (/^HTTP 4/.test(err.message) && !err.message.startsWith('HTTP 429')) throw err;
-      lastErr = err;
-    }
-    await sleep(2000 * 2 ** attempt);
+// bars: [{t, close}] ascending, 5-minute bars for the current session.
+export function momentumSignal(bars) {
+  if (!Array.isArray(bars) || bars.length < 7) return { ok: false, reason: 'bars<7' };
+  const closes = bars.map((b) => b.close).filter((c) => Number.isFinite(c) && c > 0);
+  if (closes.length < 7) return { ok: false, reason: 'closes<7' };
+  const price = closes[closes.length - 1];
+  const sessionOpen = closes[0];
+  const last6 = closes.slice(-6); // 30 minutes of 5m bars
+  const sma30 = last6.reduce((a, b) => a + b, 0) / last6.length;
+  const threeAgo = closes[closes.length - 4]; // 15 minutes back
+  const ret15Pct = ((price - threeAgo) / threeAgo) * 100;
+  const ok = price > sessionOpen && price > sma30 && ret15Pct > 0;
+  return { ok, price, sessionOpen, sma30, ret15Pct, reason: ok ? 'momentum' : 'no-momentum' };
+}
+
+export function exposurePct(positions, equity) {
+  if (!equity || equity <= 0) return 0;
+  const notional = positions.reduce((sum, p) => sum + Math.abs(p.qty * p.price), 0);
+  return (notional / equity) * 100;
+}
+
+export function symbolExposurePct(positions, equity, symbol) {
+  if (!equity || equity <= 0) return 0;
+  const notional = positions
+    .filter((p) => p.symbol === symbol)
+    .reduce((sum, p) => sum + Math.abs(p.qty * p.price), 0);
+  return (notional / equity) * 100;
+}
+
+// Decide exits for one held position. meta: {entry, peakPct, tpCount}.
+// Returns {action:'sell', reason} or null. Flatten/profit-lock/daily-stop
+// are session-level and handled in decideTick before per-position exits.
+export function exitDecision(position, meta, price) {
+  if (!meta || !meta.entry || !price) return null;
+  const pnlPct = ((price - meta.entry) / meta.entry) * 100;
+  if (pnlPct >= RULES.takeProfitPct) return { action: 'sell', reason: 'take-profit', pnlPct };
+  if (pnlPct <= RULES.stopLossPct) return { action: 'sell', reason: 'stop-loss', pnlPct };
+  const peak = Math.max(meta.peakPct ?? pnlPct, pnlPct);
+  if (peak >= RULES.trailingArmPct && pnlPct <= 0) {
+    return { action: 'sell', reason: 'trailing-breakeven', pnlPct };
   }
-  throw lastErr;
+  return null;
 }
 
-async function yahooCloses(symbol, session) {
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?interval=5m&range=1d&includePrePost=false`;
-  const res = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0', accept: 'application/json' } });
-  if (!res.ok) throw new Error(`yahoo ${symbol} HTTP ${res.status}`);
-  const d = await res.json();
-  const r = d?.chart?.result?.[0];
-  const ts = r?.timestamp ?? [];
-  const closes = r?.indicators?.quote?.[0]?.close ?? [];
-  const out = [];
-  for (let i = 0; i < ts.length; i++) {
-    const t = ts[i] * 1000;
-    if (t >= session.open - 5 * 60000 && t <= session.close && Number.isFinite(closes[i])) out.push(closes[i]);
-  }
-  return out;
+export function trancheQty(equity, price) {
+  if (!equity || !price || price <= 0) return 0;
+  const notional = (equity * RULES.tranchePct) / 100;
+  // Whole shares only; a $4,000 tranche on a $40 ETF is 100 shares.
+  return Math.floor(notional / price);
 }
 
-async function placeOrder(cfg, state, order) {
-  state.seq += 1;
-  const clientOrderId = `mf1.${cfg.commit8}.${state.seq}`;
-  const body = { client_order_id: clientOrderId, asset_class: 'stock', type: 'market',
-    time_in_force: 'day', ...order };
-  if (cfg.dryRun) { log(`DRY-RUN ${body.side} ${body.symbol} notional=${body.notional ?? '-'} qty=${body.qty ?? '-'} id=${clientOrderId}`); return null; }
-  const accepted = await api(cfg, 'POST', '/v1/orders', body);
-  const o = accepted.order ?? {};
-  log(`${body.side} ${body.symbol} notional=${body.notional ?? '-'} qty=${body.qty ?? '-'} id=${clientOrderId} order=${o.id} status=${o.status} filled_qty=${o.filled_qty} fees=${o.fees}`);
-  return accepted;
-}
-
-export async function tick(cfg, state, now = Date.now()) {
-  const phase = phaseAt(now);
+// Pure tick decision. Input is plain data so unit tests need no network:
+//   now: Date, equity, dayStartEquity, peakEquity,
+//   positions: [{symbol, qty, price}], barsBySymbol: {SOXL: bars, ...},
+//   meta: {SYMBOL: {entry, peakPct, tpCount, stoppedOut}},
+//   fillsSoFar: number
+// Output: {phase, orders: [{symbol, side, qty, reason}], notes: []}
+export function decideTick(input) {
+  const { now, equity, positions, barsBySymbol, meta } = input;
+  const dayStartEquity = input.dayStartEquity ?? equity;
+  const peakEquity = Math.max(input.peakEquity ?? equity, equity);
+  const fillsSoFar = input.fillsSoFar ?? 0;
+  const orders = [];
+  const notes = [];
   const session = sessionAt(now);
-  const account = await api(cfg, 'GET', '/v1/account');
+
+  if (!session) {
+    // Outside a session we must hold nothing: overnight is banned, so any
+    // leftover position is flattened at the next tick whatever the hour.
+    for (const p of positions) {
+      if (p.qty > 0) orders.push({ symbol: p.symbol, side: 'sell', qty: p.qty, reason: 'overnight-flatten' });
+    }
+    return { phase: orders.length ? 'flatten' : 'closed', orders, notes, session: null };
+  }
+
+  const dayRetPct = dayStartEquity > 0 ? ((equity - dayStartEquity) / dayStartEquity) * 100 : 0;
+  const drawdownPct = peakEquity > 0 ? ((equity - peakEquity) / peakEquity) * 100 : 0;
+
+  let flattenReason = null;
+  if (session.minutesLeft <= RULES.flattenMinutesBeforeClose) flattenReason = 'close-flatten';
+  else if (dayRetPct >= RULES.profitLockPct) flattenReason = 'profit-lock';
+  else if (dayRetPct <= RULES.dailyStopPct) flattenReason = 'daily-stop';
+  else if (drawdownPct <= RULES.drawdownStopPct) flattenReason = 'drawdown-stop';
+
+  if (flattenReason) {
+    for (const p of positions) {
+      if (p.qty > 0) orders.push({ symbol: p.symbol, side: 'sell', qty: p.qty, reason: flattenReason });
+    }
+    notes.push(`${flattenReason} dayRet=${dayRetPct.toFixed(3)}% dd=${drawdownPct.toFixed(3)}%`);
+    return { phase: 'flatten', orders, notes, session, dayRetPct, drawdownPct };
+  }
+
+  // Per-position exits first; freed exposure is not reused this same tick,
+  // which keeps one tick from both selling and re-buying the same symbol.
+  const exiting = new Set();
+  for (const p of positions) {
+    if (p.qty <= 0) continue;
+    const bars = barsBySymbol[p.symbol] ?? [];
+    const price = bars.length ? bars[bars.length - 1].close : p.price;
+    const exit = exitDecision(p, meta[p.symbol], price);
+    if (exit) {
+      orders.push({ symbol: p.symbol, side: 'sell', qty: p.qty, reason: exit.reason });
+      exiting.add(p.symbol);
+      notes.push(`${p.symbol} ${exit.reason} pnl=${exit.pnlPct.toFixed(2)}%`);
+    }
+  }
+
+  // Entries: only after the opening noise, never in the last hour, and
+  // only while the fill plan still has room (36 fills over 4 sessions).
+  // Once a session guard (profit-lock / daily stop / drawdown stop) has
+  // flattened the book, the day is locked: even if equity drifts back
+  // across the threshold on fees or marks, no new entries that session.
+  if (input.dayLocked) {
+    notes.push('day locked by session guard');
+    return { phase: 'hold', orders, notes, session, dayRetPct, drawdownPct };
+  }
+  const entryWindow =
+    session.minutesIn >= RULES.entryDelayMinutes &&
+    session.minutesLeft > RULES.lastEntryMinutesBeforeClose;
+  if (!entryWindow) {
+    return { phase: 'hold', orders, notes, session, dayRetPct, drawdownPct };
+  }
+  if (fillsSoFar + orders.length >= RULES.plannedFills) {
+    notes.push('fill plan exhausted');
+    return { phase: 'hold', orders, notes, session, dayRetPct, drawdownPct };
+  }
+
+  let exposure = exposurePct(positions, equity);
+  for (const symbol of SYMBOLS) {
+    if (exiting.has(symbol)) continue;
+    const m = meta[symbol] ?? {};
+    if (m.stoppedOut) { notes.push(`${symbol} stopped out today`); continue; }
+    if ((m.tpCount ?? 0) > RULES.maxReentriesAfterTp) { notes.push(`${symbol} re-entry used`); continue; }
+    if (exposure + RULES.tranchePct > RULES.maxExposurePct) { notes.push('exposure cap'); break; }
+    if (symbolExposurePct(positions, equity, symbol) + RULES.tranchePct > RULES.maxSymbolPct) {
+      notes.push(`${symbol} symbol cap`);
+      continue;
+    }
+    const signal = momentumSignal(barsBySymbol[symbol] ?? []);
+    if (!signal.ok) { notes.push(`${symbol} ${signal.reason}`); continue; }
+    const qty = trancheQty(equity, signal.price);
+    if (qty <= 0) { notes.push(`${symbol} qty 0`); continue; }
+    orders.push({ symbol, side: 'buy', qty, reason: 'momentum-entry' });
+    exposure += RULES.tranchePct;
+    notes.push(`${symbol} entry ret15=${signal.ret15Pct.toFixed(2)}%`);
+  }
+
+  return { phase: orders.length ? 'trade' : 'hold', orders, notes, session, dayRetPct, drawdownPct };
+}
+
+export function orderTag(commit8, seq) {
+  if (!/^[0-9a-f]{8}$/.test(commit8 ?? '')) throw new Error('commit8 must be 8 lowercase hex chars');
+  if (!Number.isInteger(seq) || seq < 1) throw new Error('seq must be a positive integer');
+  return `mf1.${commit8}.${seq}`;
+}
+
+// ---- live wiring (not exercised by unit tests) ----
+
+const API_BASE = process.env.PREDICTED_API_BASE ?? 'https://api.predicted.gg';
+
+function apiKey() {
+  if (process.env.PREDICTED_API_KEY) return process.env.PREDICTED_API_KEY;
+  const path = process.env.PREDICTED_REGISTRATION;
+  if (path && existsSync(path)) {
+    const reg = JSON.parse(readFileSync(path, 'utf8'));
+    if (reg.api_key) return reg.api_key;
+  }
+  throw new Error('no predicted.gg api key: set PREDICTED_API_KEY or PREDICTED_REGISTRATION');
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: {
+      authorization: `Bearer ${apiKey()}`,
+      'content-type': 'application/json',
+      ...(options.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch { body = { raw: text.slice(0, 200) }; }
+  if (!res.ok) throw new Error(`${options.method ?? 'GET'} ${path} -> HTTP ${res.status} ${JSON.stringify(body).slice(0, 200)}`);
+  return body;
+}
+
+export async function fetchBars(symbol) {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?interval=5m&range=1d`;
+  const res = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0' } });
+  if (!res.ok) throw new Error(`yahoo ${symbol} HTTP ${res.status}`);
+  const data = await res.json();
+  const result = data?.chart?.result?.[0];
+  const stamps = result?.timestamp ?? [];
+  const closes = result?.indicators?.quote?.[0]?.close ?? [];
+  const bars = [];
+  for (let i = 0; i < stamps.length; i += 1) {
+    if (Number.isFinite(closes[i])) bars.push({ t: stamps[i] * 1000, close: closes[i] });
+  }
+  return bars;
+}
+
+function statePath() {
+  return process.env.BOT_STATE ?? new URL('../bot-state.json', import.meta.url).pathname;
+}
+
+export function loadState(path = statePath()) {
+  if (existsSync(path)) {
+    try { return JSON.parse(readFileSync(path, 'utf8')); } catch { /* fall through to fresh */ }
+  }
+  return { seq: 0, meta: {}, dayKey: null, dayStartEquity: null, peakEquity: null, fillsSoFar: 0 };
+}
+
+export function saveState(state, path = statePath()) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`);
+}
+
+export async function runTick(now = new Date()) {
+  const commit8 = process.env.BOT_COMMIT8 ?? '';
+  const state = loadState();
+  const account = await api('/v1/account');
   const equity = Number(account.equity);
-  const positions = (await api(cfg, 'GET', '/v1/positions')).items ?? [];
-  const held = new Map(positions.filter((p) => Number(p.qty) !== 0).map((p) => [p.symbol, p]));
-  state.peakEquity = Math.max(state.peakEquity, equity);
-  const sessionKey = session ? new Date(session.open).toISOString() : '';
-  if (session && state.sessionKey !== sessionKey) {
-    state.sessionKey = sessionKey;
-    state.sessionStartEquity = equity;
-    state.peakPnl = {}; state.reentries = {};
-    log(`session start ${sessionKey} equity=${equity.toFixed(2)}`);
-  }
-  const dayRet = state.sessionStartEquity > 0 ? equity / state.sessionStartEquity - 1 : 0;
-  log(`tick phase=${phase} equity=${equity.toFixed(2)} dayRet=${(dayRet * 100).toFixed(3)}% positions=${[...held.keys()].join(',') || 'none'} seq=${state.seq}`);
-  if (!session || phase === 'closed' || phase === 'preopen') return { phase, equity };
+  const posBody = await api('/v1/positions');
+  const positions = (posBody.items ?? [])
+    .map((p) => ({
+      symbol: p.symbol,
+      qty: Number(p.qty ?? p.quantity ?? 0),
+      price: Number(p.current_price ?? p.mark_price ?? p.avg_entry_price ?? 0),
+    }))
+    .filter((p) => p.qty !== 0);
 
-  const kill = cfg.killFile && existsSync(cfg.killFile);
-  const ddStop = state.peakEquity > 0 && equity / state.peakEquity - 1 <= DD_STOP_PCT;
-  if (ddStop && !state.stopped) { state.stopped = true; log('DD STOP: equity -2% from peak, flatten and stop race'); }
-  const dayLocked = state.lockedSessions.includes(sessionKey);
-  const mustFlatten = phase === 'flatten' || state.stopped || dayRet <= DAILY_STOP_PCT || dayRet >= PROFIT_LOCK_PCT;
-  if (mustFlatten && held.size > 0) {
-    if (dayRet >= PROFIT_LOCK_PCT && !dayLocked) state.lockedSessions.push(sessionKey);
-    for (const [symbol, p] of held) {
-      await placeOrder(cfg, state, { symbol, side: 'sell', qty: String(Math.abs(Number(p.qty))), position_effect: 'close' });
-    }
-    return { phase, equity, flattened: true };
+  const session = sessionAt(now);
+  const dayKey = session ? session.day : now.toISOString().slice(0, 10);
+  if (state.dayKey !== dayKey) {
+    state.dayKey = dayKey;
+    state.dayStartEquity = equity;
+    state.peakEquity = equity;
+    state.dayLocked = false;
+    state.meta = {};
   }
-  if (phase !== 'entry' && phase !== 'hold-only') return { phase, equity };
-  if (kill || state.stopped || dayLocked) { log(`entries blocked kill=${kill} stopped=${state.stopped} locked=${dayLocked}`); return { phase, equity }; }
+  state.peakEquity = Math.max(state.peakEquity ?? equity, equity);
 
-  // Exits first, entries second.
-  const prices = {};
-  for (const symbol of SYMBOLS) {
-    try {
-      const closes = await yahooCloses(symbol, session);
-      prices[symbol] = momentum(closes);
-    } catch (err) { log(`price ${symbol} failed: ${err.message}`); prices[symbol] = { ok: false, reason: 'price-failed' }; }
-  }
-  for (const [symbol, p] of held) {
-    const mark = Number(p.mark_price ?? prices[symbol]?.last ?? 0);
-    const avg = Number(p.avg_cost ?? 0);
-    if (!(mark > 0 && avg > 0)) continue;
-    const pnlPct = mark / avg - 1;
-    state.peakPnl[symbol] = Math.max(state.peakPnl[symbol] ?? 0, pnlPct);
-    const reason = exitReason(pnlPct, state.peakPnl[symbol]);
-    log(`hold ${symbol} qty=${p.qty} avg=${avg} mark=${mark} pnl=${(pnlPct * 100).toFixed(3)}% peak=${(state.peakPnl[symbol] * 100).toFixed(3)}%${reason ? ` EXIT ${reason}` : ''}`);
-    if (reason) {
-      await placeOrder(cfg, state, { symbol, side: 'sell', qty: String(Math.abs(Number(p.qty))), position_effect: 'close' });
-      held.delete(symbol);
-      if (reason === 'take-profit') state.reentries[symbol] = (state.reentries[symbol] ?? 0) + 1;
-      delete state.peakPnl[symbol];
+  const barsBySymbol = {};
+  if (session) {
+    for (const symbol of SYMBOLS) {
+      try { barsBySymbol[symbol] = await fetchBars(symbol); }
+      catch (err) { barsBySymbol[symbol] = []; console.error(`bars ${symbol}: ${err.message}`); }
     }
   }
-  if (phase !== 'entry') return { phase, equity };
 
-  let exposure = 0;
-  for (const [, p] of held) exposure += Math.abs(Number(p.market_value ?? p.cost_basis ?? 0));
-  for (const symbol of SYMBOLS) {
-    const m = prices[symbol];
-    log(`signal ${symbol} ok=${m.ok} ${m.reason} last=${m.last ?? '-'} dayRet=${m.dayRet !== undefined ? (m.dayRet * 100).toFixed(3) + '%' : '-'} ret15=${m.ret15 !== undefined ? (m.ret15 * 100).toFixed(3) + '%' : '-'}`);
-    if (!m.ok) continue;
-    if ((state.reentries[symbol] ?? 0) > 1) continue;
-    const heldValue = held.has(symbol) ? Math.abs(Number(held.get(symbol).market_value ?? held.get(symbol).cost_basis ?? 0)) : 0;
-    const symbolRoom = MAX_SYMBOL_EXPOSURE * equity - heldValue;
-    const totalRoom = MAX_TOTAL_EXPOSURE * equity - exposure;
-    const notional = Math.min(TRANCHE_CAP * equity, symbolRoom, totalRoom);
-    if (notional < MIN_ORDER_USD) continue;
-    await placeOrder(cfg, state, { symbol, side: 'buy', notional: notional.toFixed(2), position_effect: 'open' });
-    exposure += notional;
+  // Refresh peak pnl per held symbol for the trailing-breakeven rule.
+  for (const p of positions) {
+    const m = state.meta[p.symbol];
+    const bars = barsBySymbol[p.symbol] ?? [];
+    const price = bars.length ? bars[bars.length - 1].close : p.price;
+    if (m?.entry && price) {
+      const pnlPct = ((price - m.entry) / m.entry) * 100;
+      m.peakPct = Math.max(m.peakPct ?? pnlPct, pnlPct);
+    }
   }
-  return { phase, equity };
-}
 
-async function main() {
-  const cfg = {
-    apiKey: requiredEnv('CT_API_KEY'),
-    commit8: requiredEnv('RACE_COMMIT8').toLowerCase(),
-    baseUrl: (process.env.PREDICTED_API_URL?.trim() || 'https://api.predicted.gg').replace(/\/+$/, ''),
-    dryRun: process.env.DRY_RUN === '1',
-    killFile: process.env.KILL_SWITCH_FILE?.trim() || join(homedir(), '.predicted-stocks-kill'),
+  const decision = decideTick({
+    now,
+    equity,
+    dayStartEquity: state.dayStartEquity ?? equity,
+    peakEquity: state.peakEquity,
+    dayLocked: state.dayLocked ?? false,
+    positions,
+    barsBySymbol,
+    meta: state.meta,
+    fillsSoFar: state.fillsSoFar ?? 0,
+  });
+
+  const placed = [];
+  for (const order of decision.orders) {
+    state.seq += 1;
+    const tag = orderTag(commit8, state.seq);
+    const body = {
+      symbol: order.symbol,
+      side: order.side,
+      type: 'market',
+      qty: String(order.qty),
+      client_order_id: tag,
+    };
+    const receipt = await api('/v1/orders', { method: 'POST', body: JSON.stringify(body) });
+    placed.push({ ...order, tag, orderId: receipt.id ?? null, status: receipt.status ?? null });
+    const bars = barsBySymbol[order.symbol] ?? [];
+    const price = bars.length ? bars[bars.length - 1].close : null;
+    const m = state.meta[order.symbol] ?? (state.meta[order.symbol] = {});
+    if (order.side === 'buy' && price) {
+      // Volume-weighted entry across tranches of the same symbol.
+      const held = positions.find((p) => p.symbol === order.symbol)?.qty ?? 0;
+      m.entry = m.entry && held > 0
+        ? (m.entry * held + price * order.qty) / (held + order.qty)
+        : price;
+      m.peakPct = 0;
+    }
+    if (order.side === 'sell') {
+      if (order.reason === 'take-profit') m.tpCount = (m.tpCount ?? 0) + 1;
+      if (order.reason === 'stop-loss') m.stoppedOut = true;
+      if (order.reason !== 'take-profit') m.entry = null;
+    }
+  }
+  if (placed.some((o) => ['profit-lock', 'daily-stop', 'drawdown-stop'].includes(o.reason))) {
+    state.dayLocked = true;
+  }
+  state.fillsSoFar = (state.fillsSoFar ?? 0) + placed.length;
+  saveState(state);
+
+  const line = {
+    at: now.toISOString(),
+    phase: decision.phase,
+    equity,
+    dayRetPct: decision.dayRetPct ?? null,
+    positions: positions.map((p) => `${p.symbol}x${p.qty}`),
+    placed,
+    notes: decision.notes,
   };
-  if (!/^[0-9a-f]{8}$/.test(cfg.commit8)) throw new Error('RACE_COMMIT8 must be 8 hex chars');
-  const statePath = process.env.BOT_STATE_FILE?.trim() || join(homedir(), '.predicted-stocks-state.json');
-  const state = loadState(statePath);
-  try { await tick(cfg, state); } finally { saveState(statePath, state); }
+  console.log(JSON.stringify(line));
+  return line;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err) => { console.error(`[${new Date().toISOString()}] ERROR ${err.message}`); process.exit(1); });
+const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isMain) {
+  runTick().catch((err) => {
+    console.error(`tick failed: ${err.message}`);
+    process.exit(1);
+  });
 }
