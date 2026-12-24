@@ -36,9 +36,9 @@ const TP_PCT = 0.025;
 const STOP_PCT = -0.012;
 const TRAIL_ARM_PCT = 0.015;
 const TRAIL_FLOOR_PCT = 0.003;
-const DAILY_STOP_PCT = -0.015;
+const DAILY_STOP_PCT = -0.010;
 const PROFIT_LOCK_PCT = 0.02;
-const DD_STOP_PCT = -0.02; // from window peak equity: stop trading the race
+const DD_STOP_PCT = -0.01; // from window peak equity: flatten + stop race (gate bound <=1%)
 const ENTRY_DELAY_MIN = 15;
 const ENTRY_CUTOFF_MIN_BEFORE_CLOSE = 60;
 const FLATTEN_MIN_BEFORE_CLOSE = 35;
