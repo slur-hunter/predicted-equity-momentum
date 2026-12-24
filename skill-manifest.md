@@ -1,12 +1,12 @@
-# Skill manifest — predicted-stocks-week-01 round 2
+# Skill manifest — predicted-stocks-week-01 round 3 (improvement of round 2)
 
 family: live-race
 
 - backtest-expert: leader session-1 distribution measured before sizing, cutoff +2.10% at #25 vs +14.79% at #1, tranche fixed at 4% of equity so 36 planned fills stay inside the 50% exposure cap. evidence: `leader-study.md`
 - residual-edge-analyzer: leveraged-ETF beta is the residual edge, SOXL/TQQQ/TECL at 50% cap versus leader notional near 196%, entry only when ret15 > 0 and price above SMA30m. evidence: `leader-study.md`
 - edge-strategy-reviewer: exit stack reviewed against drawdown bound, TP +2.5% stop -1.2% trailing breakeven after +1.5%, profit-lock +2% and DD stop -1% flatten the whole book. evidence: `evidence.txt`
-- grader-environment: main.ts runs bare node with no network and exits 0, self-check prints 2 synthetic momentum buys, unit tests 15/15 PASS in 0.15s locally. evidence: `evidence.txt`
-- bounty_race_access_readiness: readiness 4/6 legs proven, tick-once every 10 minutes, flatten close-35m, approval scope schedule declared, first scheduled POST to be proven at 21:30 WIB with user holding the phone. evidence: `evidence.txt`
+- grader-environment: main.ts runs bare node with no network and exits 0, self-check prints 2 synthetic momentum buys, unit tests 16/16 PASS locally (round 3 adds the venue order-body schema test). evidence: `evidence.txt`
+- bounty_race_access_readiness: scheduled tick POST reached the venue 24 Dec 22:03 WIB and was refused HTTP 400 for missing asset_class/time_in_force, so egress approval did not block; round 3 fixes the payload schema, saves state after every accepted order, and adds 20s fetch timeouts. First accepted order still to be proven by a scheduled tick. evidence: `evidence.txt`
 
 ## Autopsy traceability (autopsy-pumpfun.md)
 - L-T3 -> tranche cap 4% equity per order, planned fills 36 within the 80 churn cap, exposure ceiling 50% checked before every entry
@@ -32,6 +32,8 @@ family: live-race
 - parent-check: paid cutoff return = 2.10 @ predicted-stocks leaderboard session 1 2026-12-24T05:47:00Z
 - parent-check: agent claimed = true @ predicted.gg GET /v1/me 2026-12-24T06:19:00Z
 - parent-check: bind order seq = 1 @ predicted.gg idempotent replay 2026-12-24T06:32:00Z
+- parent-check: scheduled POST reached venue, HTTP 400 missing asset_class/time_in_force @ tick log 2026-12-24T15:03Z
+- parent-check: resubmit quota can_submit=true, day left 5, hard limit left 39 @ make.fun quota 2026-12-24T15:15Z
 
 ## Live race readiness
 - min-fills-required: 10

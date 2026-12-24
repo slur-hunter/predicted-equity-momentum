@@ -7,6 +7,7 @@ import {
   exitDecision,
   exposurePct,
   momentumSignal,
+  orderBody,
   orderTag,
   sessionAt,
   trancheQty,
@@ -148,6 +149,32 @@ test('order tags are mf1.<commit8>.<n> and validated', () => {
   assert.equal(orderTag('491a3d9a', 7), 'mf1.491a3d9a.7');
   assert.throws(() => orderTag('XYZ', 1));
   assert.throws(() => orderTag('491a3d9a', 0));
+});
+
+test('order body carries venue-mandatory asset_class and time_in_force', () => {
+  // Round 2 omitted both and the venue refused the first scheduled
+  // order HTTP 400 at 22:03 WIB on 24 Dec 2026. Pin the full schema.
+  const body = orderBody(
+    { symbol: 'SOXL', side: 'buy', qty: 100, reason: 'momentum-entry' },
+    orderTag('aebc5280', 1),
+  );
+  assert.deepEqual(body, {
+    symbol: 'SOXL',
+    side: 'buy',
+    type: 'market',
+    asset_class: 'stock',
+    time_in_force: 'day',
+    qty: '100',
+    client_order_id: 'mf1.aebc5280.1',
+  });
+  const sell = orderBody(
+    { symbol: 'TQQQ', side: 'sell', qty: 50, reason: 'close-flatten' },
+    orderTag('aebc5280', 2),
+  );
+  assert.equal(sell.asset_class, 'stock');
+  assert.equal(sell.time_in_force, 'day');
+  assert.equal(sell.qty, '50');
+  assert.match(sell.client_order_id, /^mf1\.[0-9a-f]{8}\.\d+$/);
 });
 
 test('bind nonce is deterministic mf1: plus 40 base32 chars', () => {

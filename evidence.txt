@@ -15,3 +15,28 @@ Round-2 evidence, 24 Dec 2026 (all times WIB)
   Egress approval scope at schedule level is proven only when the
   first scheduled order lands in the 21:30 session; user holds the
   phone for that card. This is declared, not claimed as proven.
+
+Round-3 evidence, 24 Dec 2026 (all times WIB)
+- Tick 21:53: hold, notes SOXL/TQQQ/TECL bars<7 (signal needs 7 bars,
+  so first evaluable tick was later than open+15m plan).
+- Tick 22:03: signal passed, scheduled POST /v1/orders REACHED the
+  venue (egress approval did not block) and was refused HTTP 400:
+  asset_class "" not in [crypto stock option fx prediction];
+  time_in_force "" not day or gtc. Round-2 body omitted both fields.
+  No order sent, state seq 0, fills 0, equity $100,000, positions [].
+- Resubmit check before patching: make.fun quota can_submit=true,
+  entries_made 2, entries_kept 1, day cap 6 taken 1 left 5,
+  hard limit left 39, max 40 entries per account; requirements
+  improvement check text explicitly contemplates bundle + submit
+  again before the deadline. Round-2 entry is not cancelled by a
+  new entry; fills are distinguished by commit tag.
+- Round-3 patch (strategy/risk numbers unchanged): orderBody()
+  exported with asset_class "stock" and time_in_force "day";
+  saveState after every accepted order; 20s AbortSignal.timeout on
+  venue and Yahoo fetches.
+- Unit tests: node --test test/bot.test.mjs -> 16/16 PASS, including
+  new order-body schema test (asset_class stock, time_in_force day,
+  qty string, tag format). Round-2 tests never exercised the live
+  payload schema; that gap caused the 400.
+- PREDICTED.json unchanged, bind not repeated. No manual order sent;
+  first round-3 order must come from the scheduled tick.

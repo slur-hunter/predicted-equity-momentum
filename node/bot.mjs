@@ -229,9 +229,26 @@ export function orderTag(commit8, seq) {
   return `mf1.${commit8}.${seq}`;
 }
 
-// ---- live wiring (not exercised by unit tests) ----
+// Venue order payload. Round 3 fix: the scheduled tick at 22:03 WIB on
+// 24 Dec 2026 reached the venue and was refused HTTP 400 because the
+// round-2 body omitted asset_class and time_in_force, both mandatory.
+// Extracted as a pure exported function so unit tests pin the schema.
+export function orderBody(order, tag) {
+  return {
+    symbol: order.symbol,
+    side: order.side,
+    type: 'market',
+    asset_class: 'stock',
+    time_in_force: 'day',
+    qty: String(order.qty),
+    client_order_id: tag,
+  };
+}
+
+// ---- live wiring ----
 
 const API_BASE = process.env.PREDICTED_API_BASE ?? 'https://api.predicted.gg';
+const FETCH_TIMEOUT_MS = 20_000;
 
 function apiKey() {
   if (process.env.PREDICTED_API_KEY) return process.env.PREDICTED_API_KEY;
@@ -246,6 +263,7 @@ function apiKey() {
 async function api(path, options = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     headers: {
       authorization: `Bearer ${apiKey()}`,
       'content-type': 'application/json',
@@ -261,7 +279,10 @@ async function api(path, options = {}) {
 
 export async function fetchBars(symbol) {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?interval=5m&range=1d`;
-  const res = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0' } });
+  const res = await fetch(url, {
+    headers: { 'user-agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   if (!res.ok) throw new Error(`yahoo ${symbol} HTTP ${res.status}`);
   const data = await res.json();
   const result = data?.chart?.result?.[0];
@@ -350,14 +371,10 @@ export async function runTick(now = new Date()) {
   for (const order of decision.orders) {
     state.seq += 1;
     const tag = orderTag(commit8, state.seq);
-    const body = {
-      symbol: order.symbol,
-      side: order.side,
-      type: 'market',
-      qty: String(order.qty),
-      client_order_id: tag,
-    };
-    const receipt = await api('/v1/orders', { method: 'POST', body: JSON.stringify(body) });
+    const receipt = await api('/v1/orders', {
+      method: 'POST',
+      body: JSON.stringify(orderBody(order, tag)),
+    });
     placed.push({ ...order, tag, orderId: receipt.id ?? null, status: receipt.status ?? null });
     const bars = barsBySymbol[order.symbol] ?? [];
     const price = bars.length ? bars[bars.length - 1].close : null;
@@ -375,11 +392,15 @@ export async function runTick(now = new Date()) {
       if (order.reason === 'stop-loss') m.stoppedOut = true;
       if (order.reason !== 'take-profit') m.entry = null;
     }
+    if (['profit-lock', 'daily-stop', 'drawdown-stop'].includes(order.reason)) {
+      state.dayLocked = true;
+    }
+    state.fillsSoFar = (state.fillsSoFar ?? 0) + 1;
+    // Persist after EVERY accepted order (round 3): if a later order in
+    // this same tick fails, the earlier order's seq/meta/fill count are
+    // already on disk, so the next tick cannot re-place it or reuse seq.
+    saveState(state);
   }
-  if (placed.some((o) => ['profit-lock', 'daily-stop', 'drawdown-stop'].includes(o.reason))) {
-    state.dayLocked = true;
-  }
-  state.fillsSoFar = (state.fillsSoFar ?? 0) + placed.length;
   saveState(state);
 
   const line = {
